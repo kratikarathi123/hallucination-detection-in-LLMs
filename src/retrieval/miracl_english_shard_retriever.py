@@ -8,10 +8,15 @@ from rank_bm25 import BM25Okapi
 
 class MIRACLEnglishShardRetriever:
 
-    def __init__(self):
+    def __init__(self, num_shards=None):
 
         self.language = "en"
-        self.num_shards = 66
+        if num_shards is not None:
+            self.num_shards = int(num_shards)
+        else:
+            import os
+            self.num_shards = int(os.environ.get("MIRACL_EN_SHARDS", "1"))
+        self._cached_single_shard = None
 
     def tokenize(self, text):
 
@@ -73,86 +78,117 @@ class MIRACLEnglishShardRetriever:
             [] for _ in claims
         ]
 
-        for shard_number in range(
-            self.num_shards
-        ):
+        if self.num_shards == 1:
+            if self._cached_single_shard is None:
+                passages = self.load_shard(0)
+                print("Building BM25 for shard 1...")
+                documents = [
+                    self.tokenize(item["title"] + " " + item["text"])
+                    for item in passages
+                ]
+                bm25 = BM25Okapi(documents)
+                self._cached_single_shard = (passages, bm25)
+            passages, bm25 = self._cached_single_shard
 
-            passages = self.load_shard(
-                shard_number
-            )
-
-            print(
-                f"Building BM25 for shard "
-                f"{shard_number + 1}..."
-            )
-
-            documents = [
-                self.tokenize(
-                    item["title"] + " " + item["text"]
-                )
-                for item in passages
-            ]
-
-            bm25 = BM25Okapi(documents)
-
-            for claim_index, tokens in enumerate(
-                query_tokens
-            ):
-
-                scores = bm25.get_scores(
-                    tokens
-                )
-
-                shard_top_k = min(
-                    top_k,
-                    len(scores)
-                )
-
-                top_indices = scores.argsort()[
-                    -shard_top_k:
-                ][::-1]
+            for claim_index, tokens in enumerate(query_tokens):
+                scores = bm25.get_scores(tokens)
+                shard_top_k = min(top_k, len(scores))
+                top_indices = scores.argsort()[-shard_top_k:][::-1]
 
                 for index in top_indices:
-
-                    score = float(
-                        scores[index]
-                    )
-
+                    score = float(scores[index])
                     if score <= 0:
                         continue
-
                     item = passages[index].copy()
-
                     item["relevance_score"] = score
+                    global_results[claim_index].append(item)
+
+                global_results[claim_index].sort(
+                    key=lambda x: x["relevance_score"],
+                    reverse=True
+                )
+                global_results[claim_index] = global_results[claim_index][:top_k]
+        else:
+            for shard_number in range(
+                self.num_shards
+            ):
+
+                passages = self.load_shard(
+                    shard_number
+                )
+
+                print(
+                    f"Building BM25 for shard "
+                    f"{shard_number + 1}..."
+                )
+
+                documents = [
+                    self.tokenize(
+                        item["title"] + " " + item["text"]
+                    )
+                    for item in passages
+                ]
+
+                bm25 = BM25Okapi(documents)
+
+                for claim_index, tokens in enumerate(
+                    query_tokens
+                ):
+
+                    scores = bm25.get_scores(
+                        tokens
+                    )
+
+                    shard_top_k = min(
+                        top_k,
+                        len(scores)
+                    )
+
+                    top_indices = scores.argsort()[
+                        -shard_top_k:
+                    ][::-1]
+
+                    for index in top_indices:
+
+                        score = float(
+                            scores[index]
+                        )
+
+                        if score <= 0:
+                            continue
+
+                        item = passages[index].copy()
+
+                        item["relevance_score"] = score
+
+                        global_results[
+                            claim_index
+                        ].append(item)
 
                     global_results[
                         claim_index
-                    ].append(item)
+                    ].sort(
+                        key=lambda x: x[
+                            "relevance_score"
+                        ],
+                        reverse=True
+                    )
 
-                global_results[
-                    claim_index
-                ].sort(
-                    key=lambda x: x[
-                        "relevance_score"
-                    ],
-                    reverse=True
+                    global_results[
+                        claim_index
+                    ] = global_results[
+                        claim_index
+                    ][:top_k]
+
+                print(
+                    f"Processed shard "
+                    f"{shard_number + 1}/"
+                    f"{self.num_shards}"
                 )
 
-                global_results[
-                    claim_index
-                ] = global_results[
-                    claim_index
-                ][:top_k]
-
-            print(
-                f"Processed shard "
-                f"{shard_number + 1}/"
-                f"{self.num_shards}"
-            )
-
-            del passages
-            del documents
-            del bm25
+                del passages
+                del documents
+                del bm25
 
         final_results = []
 

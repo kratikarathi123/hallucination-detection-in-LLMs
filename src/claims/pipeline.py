@@ -66,6 +66,8 @@ def process_question(
 You are a factual question-answering assistant.
 
 Answer the following question concisely.
+Use complete, self-contained sentences that state the relevant subject and relationship.
+Express even a short answer as a complete sentence.
 Do not add unrelated historical details.
 Do not guess when you do not know the answer.
 
