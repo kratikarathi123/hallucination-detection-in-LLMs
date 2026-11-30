@@ -8,6 +8,8 @@ Requires Ollama to be running for fast generation:
   ollama serve   (in a separate terminal)
 """
 import os
+from inspect import signature
+
 import streamlit as st
 
 from src.application.orchestrator import (
@@ -47,6 +49,7 @@ LABEL_TEXT = {
     "contradicted": "CONTRADICTED",
     "unsupported": "NOT ENOUGH EVIDENCE",
 }
+_INCOMPLETE_REVIEW = "Verification incomplete"
 
 STATUS_EMOJI = {
     "support_dominant": "🟢",
@@ -65,15 +68,15 @@ def _verdict_badge(label: str) -> str:
 
 
 def _summarize_verdicts(verified_claims: list[dict]) -> dict:
-    counts = {"supported": 0, "contradicted": 0, "unsupported": 0}
+    counts = {"supported": 0, "contradicted": 0, "unsupported": 0, "incomplete": 0}
     for vc in verified_claims:
-        lbl = vc.get("label", "unsupported")
+        lbl = "incomplete" if vc.get("review_status") == "failed" else vc.get("label", "unsupported")
         counts[lbl] = counts.get(lbl, 0) + 1
     return counts
 
 
 def _source_name(source: str) -> str:
-    return {"web": "Tavily Web", "official": "Official PMO profile"}.get(source, source.upper())
+    return {"web": "Tavily Web", "official": "Official government profile"}.get(source, source.upper())
 
 
 def _clear_verification() -> None:
@@ -86,7 +89,7 @@ def _clear_results() -> None:
 
 
 # Discard results produced by older versions of the pipeline.
-_CLAIM_RESULTS_VERSION = 8
+_CLAIM_RESULTS_VERSION = 18
 if st.session_state.get("claim_results_version") != _CLAIM_RESULTS_VERSION:
     _clear_results()
     st.session_state["claim_results_version"] = _CLAIM_RESULTS_VERSION
@@ -126,8 +129,7 @@ with st.sidebar:
     tavily_key = tavily_input.strip() or os.environ.get("TAVILY_API_KEY", "").strip()
 
     if tavily_key:
-        st.success("Verification will search Tavily and the available local corpus. "
-                   "For current India PM claims, it also checks the official PMO profile.")
+        st.success("Verification will search Tavily and the available local corpus.")
     else:
         st.info("Verification will use the available local corpus only.")
 
@@ -231,6 +233,8 @@ if result:
     if result["claims"]:
         for c in result["claims"]:
             st.markdown(f"**{c['claim_id']}.** {c['claim']}")
+            if c.get("claim_source"):
+                st.caption(f"Completed from the question and your answer “{c['claim_source']}”.")
     else:
         st.warning("The extractor found no checkable statements. Try a complete statement you want to verify.")
 
@@ -248,20 +252,24 @@ if result:
                     f"{claim_text[:60]}…" if claim_text else "Done."
                 )
                 progress_bar.progress(pct, text=label)
-                status_text.caption(label)
 
             try:
-                with st.spinner("Checking claims against the retrieved passages…"):
-                    verified = run_verification_pipeline(
-                        result, progress_callback=_progress, tavily_api_key=tavily_key,
-                    )
+                # Streamlit can rerun this page while an older imported pipeline is still loaded.
+                stage_options = {}
+                if "stage_callback" in signature(run_verification_pipeline).parameters:
+                    stage_options["stage_callback"] = status_text.caption
+                verified = run_verification_pipeline(
+                    result, progress_callback=_progress, tavily_api_key=tavily_key,
+                    **stage_options,
+                )
                 st.session_state["verified_result"] = verified
-                progress_bar.empty()
-                status_text.empty()
                 st.rerun()
             except Exception as exc:
                 st.error(f"Verification failed: {exc}")
                 st.exception(exc)
+            finally:
+                progress_bar.empty()
+                status_text.empty()
 
 # ---------------------------------------------------------------------------
 # Display verification results
@@ -279,6 +287,8 @@ if verified_result:
     col1.metric("✅ Supported", counts.get("supported", 0))
     col2.metric("❌ Contradicted", counts.get("contradicted", 0))
     col3.metric("⚠️ Not Enough Evidence", counts.get("unsupported", 0))
+    if counts["incomplete"]:
+        st.warning(f"{_INCOMPLETE_REVIEW} for {counts['incomplete']} claim(s).")
 
     retrieval_sources = set()
     for vc in verified_claims:
@@ -298,6 +308,7 @@ if verified_result:
     # Per-claim breakdown
     for vc in verified_claims:
         label = vc.get("label", "unsupported")
+        incomplete_review = vc.get("review_status") == "failed"
         emoji = LABEL_EMOJI.get(label, "❓")
         sup = vc.get("support_score", 0.0)
         con = vc.get("contradict_score", 0.0)
@@ -307,12 +318,15 @@ if verified_result:
             f"{emoji} Claim {vc['claim_id']}: {vc['claim'][:100]}…"
             if len(vc["claim"]) > 100
             else f"{emoji} Claim {vc['claim_id']}: {vc['claim']}",
-            expanded=(label == "contradicted"),
+            expanded=(label == "contradicted" or incomplete_review),
         ):
-            st.markdown(f"**Verdict:** {_verdict_badge(label)}")
+            if incomplete_review:
+                st.markdown(f"**{_INCOMPLETE_REVIEW}**")
+            else:
+                st.markdown(f"**Verdict:** {_verdict_badge(label)}")
             if vc.get("verification_claim", vc["claim"]) != vc["claim"]:
-                st.caption(f"Interpreted from your question as “{vc['verification_claim']}”")
-            if vc.get("decision_method") != "officeholder":
+                st.caption(f"Verified as “{vc['verification_claim']}”")
+            if vc.get("decision_method") == "nli" and not incomplete_review:
                 st.markdown(
                     f"**Support score:** `{sup:.3f}`   "
                     f"**Contradiction score:** `{con:.3f}`"
@@ -342,7 +356,7 @@ if verified_result:
                         st.write(ev_text[:600] + "…" if len(ev_text) > 600 else ev_text)
                     if best_ev.get("url"):
                         st.markdown(f"[Source URL ↗]({best_ev['url']})")
-            elif vc.get("evidence"):
+            elif vc.get("evidence") and not incomplete_review:
                 st.caption("The retrieved passages do not establish a verdict.")
 
             # If both support and contradiction are notable, surface the contradicting passage explicitly

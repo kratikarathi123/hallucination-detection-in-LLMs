@@ -12,7 +12,7 @@ def calculate_confidence(support_score, contradict_score, *, decision_method="nl
     This is a heuristic assessment, not a calibrated probability.
     """
 
-    if decision_method == "officeholder":
+    if decision_method in {"officeholder", "timeline", "quantity"}:
         return {
             "score_balance": None,
             "status": "direct_evidence" if label in {"supported", "contradicted"} else "insufficient_data",
@@ -45,6 +45,13 @@ def calculate_confidence(support_score, contradict_score, *, decision_method="nl
                 "The support score reaches the threshold, "
                 "while the contradiction score does not."
             )
+        }
+
+    if label == "supported":
+        return {
+            "score_balance": round(support_score, 3),
+            "status": "support_dominant",
+            "interpretation": "The cited passage directly supports the claim.",
         }
 
     if label == "contradicted" and contradict_score < THRESHOLD:
@@ -107,6 +114,10 @@ def generate_explanation(record):
         summary = record["reason"]
         strongest_support = best_evidence if label == "supported" else None
         strongest_contradiction = best_evidence if label == "contradicted" else None
+    elif record.get("decision_method") in {"timeline", "quantity"}:
+        summary = record["reason"]
+        strongest_support = best_evidence if label == "supported" else None
+        strongest_contradiction = best_evidence if label == "contradicted" else None
     elif support_score is None or contradict_score is None:
         summary = (
             "Insufficient score information to assess this claim."
@@ -118,7 +129,7 @@ def generate_explanation(record):
         )
     elif label == "contradicted" and record.get("evidence_quote"):
         summary = "The cited passage directly contradicts the claim."
-    elif support_score >= THRESHOLD:
+    elif label == "supported" or support_score >= THRESHOLD:
         summary = (
             "The retrieved evidence provides support for this claim."
         )

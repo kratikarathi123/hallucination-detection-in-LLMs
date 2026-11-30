@@ -20,6 +20,107 @@ def selection(*items):
 
 
 class ClaimExtractionTests(unittest.TestCase):
+    def test_first_person_preferences_are_not_extracted_as_factual_claims(self):
+        for answer, language in (("मुझे गर्म चाय पसंद है।", "hi"), ("I prefer quiet beaches.", "en")):
+            with self.subTest(answer=answer), patch("src.claims.extractor.generate_claim_json") as generate:
+                self.assertEqual(extract_claims(answer, language), [])
+                generate.assert_not_called()
+
+    def test_independent_contrast_keeps_the_negation_in_its_own_claim(self):
+        with patch("src.claims.extractor.generate_claim_json", return_value=selection(1)):
+            result = extract_claims("The engine cannot start in cold weather, but it can run after warming up.")
+        self.assertEqual([item["claim"] for item in result], [
+            "The engine cannot start in cold weather.", "it can run after warming up.",
+        ])
+
+    def test_short_year_uses_the_question_and_preserves_the_supplied_value(self):
+        with patch("src.claims.extractor.generate_claim_json") as generate:
+            result = extract_claims("1987", question="In which year did the Berlin Wall fall?")
+        self.assertEqual(result, [{
+            "claim_id": 1, "claim": "The Berlin Wall did fall in 1987.", "claim_source": "1987",
+        }])
+        generate.assert_not_called()
+
+    def test_a_short_hindi_count_preserves_the_question_subject(self):
+        with patch("src.claims.extractor.generate_claim_json") as generate:
+            result = extract_claims("छह।", "hi", question="पंचभुज की कितनी भुजाएँ होती हैं?")
+        self.assertEqual(result, [{"claim_id": 1, "claim": "पंचभुज की छह भुजाएँ होती हैं।", "claim_source": "छह।"}])
+        generate.assert_not_called()
+
+    def test_a_bare_word_does_not_become_a_claim_without_context(self):
+        self.assertEqual(extract_claims("लाल।", "hi", question="क्या तुम तैयार हो?"), [])
+
+    def test_short_year_preserves_passive_english_word_order(self):
+        with patch("src.claims.extractor.generate_claim_json") as generate:
+            result = extract_claims("1972.", question="When was the station built?")
+        self.assertEqual(result, [{"claim_id": 1, "claim": "The station was built in 1972.", "claim_source": "1972."}])
+        generate.assert_not_called()
+
+    def test_known_factual_clauses_survive_a_model_that_drops_the_sentence(self):
+        with patch("src.claims.extractor.generate_claim_json", return_value=selection()):
+            for answer, language, claims in (
+                (
+                    "Marie Curie won the Nobel Prize in Physics, and she was born in Paris.",
+                    "en",
+                    ["Marie Curie won the Nobel Prize in Physics.", "she was born in Paris."],
+                ),
+                (
+                    "चंद्रयान-3 वर्ष 2023 में चंद्रमा पर उतरा और उसका रोवर प्रज्ञान था।",
+                    "hi",
+                    ["चंद्रयान-3 वर्ष 2023 में चंद्रमा पर उतरा।", "चंद्रयान-3 का रोवर प्रज्ञान था।"],
+                ),
+                ("The yen is the currency of South Korea.", "hi", ["The yen is the currency of South Korea."]),
+            ):
+                with self.subTest(answer=answer):
+                    self.assertEqual([claim["claim"] for claim in extract_claims(answer, language)], claims)
+
+    def test_romanized_hindi_statement_survives_empty_model_selection(self):
+        with patch("src.claims.extractor.generate_claim_json", return_value=selection()):
+            for answer in ("Ek dabbe mein chhah seetiyaan hoti hain.", "Somvaar ko 3 baje taapmaan 28 degree tha.",
+                           "कमल केंद्र 2005 में खुला।"):
+                with self.subTest(answer=answer):
+                    self.assertEqual(extract_claims(answer, "hi"), [{"claim_id": 1, "claim": answer}])
+            self.assertEqual(extract_claims("Kya dabbe mein seetiyaan hain", "hi"), [])
+            self.assertEqual(extract_claims("Mujhe chai pasand hai.", "hi"), [])
+
+    def test_answer_that_restates_the_question_is_not_inserted_as_a_fragment(self):
+        with patch("src.claims.extractor.generate_claim_json", return_value=selection()) as generate:
+            claims = extract_claims("महिला दल पहली प्रतियोगिता जीती।", "hi",
+                                    question="पहली प्रतियोगिता किसने जीती?")
+        self.assertEqual(claims, [])
+        self.assertEqual(generate.call_count, 2)
+
+    def test_fragment_templates_cannot_swap_the_answer_or_add_a_fact(self):
+        with patch("src.claims.extractor.generate_claim_json", side_effect=[
+            selection(), selection(), json.dumps({"template": "Yuki Ito founded {answer} in 1895."}),
+        ]):
+            self.assertEqual(extract_claims("Delta Labs", question="Which company did Yuki Ito found?"), [])
+
+    def test_short_answers_preserve_title_and_hindi_year_context(self):
+        with patch("src.claims.extractor.generate_claim_json", return_value=selection()):
+            title = extract_claims("Jane Austen", question="Who wrote Pride and Prejudice?")
+            year = extract_claims("1984", "hi", question="संग्रहालय कब खुला था?")
+            opinion = extract_claims("Mango", question="What is the best ice cream flavor?")
+        self.assertEqual(title[0]["claim"], "Jane Austen wrote Pride and Prejudice.")
+        self.assertEqual(year[0]["claim"], "संग्रहालय 1984 में खुला था।")
+        self.assertEqual(opinion, [])
+
+    def test_relative_clauses_copy_the_correct_subject(self):
+        with patch("src.claims.extractor.generate_claim_json", return_value=selection(1)):
+            cases = (
+                ("Marie Curie, who was born in Warsaw, won the Nobel Prize.",
+                 ["Marie Curie won the Nobel Prize.", "Marie Curie was born in Warsaw."]),
+                ("Ada Lovelace was a mathematician who wrote notes.",
+                 ["Ada Lovelace was a mathematician.", "Ada Lovelace wrote notes."]),
+                ("Alice Jones hired a doctor who studied in Rome.",
+                 ["Alice Jones hired a doctor who studied in Rome."]),
+                ("Alice Jones is a friend of someone who studied in Rome.",
+                 ["Alice Jones is a friend of someone who studied in Rome."]),
+            )
+            for answer, expected in cases:
+                with self.subTest(answer=answer):
+                    self.assertEqual([item["claim"] for item in extract_claims(answer)], expected)
+
     def test_retains_false_statements_regardless_of_word_order_or_topic(self):
         cases = (
             "cm of up is narendra modi.",
@@ -109,12 +210,12 @@ class VerificationRegressionTests(unittest.TestCase):
             patch.object(orchestrator, "retrieve_evidence_for_claim", return_value=evidence),
             patch.object(verifier, "nli_scores", return_value=high),
             patch.object(
-                verifier, "generate_claim_json", return_value='{"contradiction": false, "quote": ""}',
+                verifier, "generate_claim_json", return_value='{"support_id": 0, "contradict_id": 0}',
             ) as check_evidence,
         ):
             result = orchestrator.run_verification_pipeline(prepared)
 
-        self.assertEqual(check_evidence.call_count, 2)
+        check_evidence.assert_not_called()
         verified = result["verified_claims"][0]
         self.assertEqual(verified["label"], "unsupported")
         self.assertEqual(verified["contradict_score"], 0.0)
@@ -126,7 +227,7 @@ class VerificationRegressionTests(unittest.TestCase):
             patch.object(verifier, "nli_scores", return_value=high) as score,
             patch.object(
                 verifier, "generate_claim_json",
-                return_value=json.dumps({"contradiction": True, "quote": evidence[0]["text"]}),
+                return_value='{"support_id": 0, "contradict_id": 1}',
             ),
         ):
             result = verifier.verify_claim(
@@ -145,7 +246,7 @@ class VerificationRegressionTests(unittest.TestCase):
         high = {"entailment": 0.01, "neutral": 0.01, "contradiction": 0.98}
         with (
             patch.object(verifier, "nli_scores", return_value=high),
-            patch.object(verifier, "generate_claim_json", return_value='{"contradiction": false}'),
+            patch.object(verifier, "generate_claim_json", return_value='{"support_id": 0, "contradict_id": 0}'),
         ):
             result = verifier.verify_claim(claim, evidence, confirm_contradictions=True)
         self.assertEqual(result["label"], "unsupported")
@@ -153,6 +254,23 @@ class VerificationRegressionTests(unittest.TestCase):
 
 
 class StreamlitResultTests(unittest.TestCase):
+    def test_verify_button_uses_the_pipeline_available_during_a_rerun(self):
+        app = AppTest.from_file("app.py").run()
+        app.session_state["latest_result"] = {
+            "answer": "Earth has one moon.",
+            "claims": [{"claim_id": 1, "claim": "Earth has one moon."}],
+        }
+        app.run()
+
+        def previous_pipeline(result, progress_callback=None, *, tavily_api_key=None):
+            progress_callback(0, 1, result["claims"][0]["claim"])
+            return {**result, "verified_claims": []}
+
+        with patch.object(orchestrator, "run_verification_pipeline", previous_pipeline):
+            next(button for button in app.button if "Verify claims with evidence" in button.label).click().run()
+        self.assertFalse(list(app.exception))
+        self.assertIn("verified_result", app.session_state)
+
     def test_discards_results_from_an_older_extractor(self):
         app = AppTest.from_file("app.py")
         app.session_state["latest_result"] = {

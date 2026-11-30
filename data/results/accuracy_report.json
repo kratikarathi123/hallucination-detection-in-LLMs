@@ -1,0 +1,193 @@
+{
+  "held_out_evidence_classification": {
+    "questions": 200,
+    "examples": 600,
+    "method": "Classify supplied evidence for standalone claims. Most test examples are fictional records.",
+    "train_validation_correct": {
+      "0.1": 496,
+      "0.025": 525,
+      "0.005": 540,
+      "0.001": 544,
+      "0.0002": 548
+    },
+    "base": {
+      "all": {
+        "correct": 428,
+        "total": 600,
+        "confusion": {
+          "neutral -> contradiction": 87,
+          "entailment -> contradiction": 2,
+          "entailment -> neutral": 6,
+          "neutral -> entailment": 59,
+          "contradiction -> entailment": 9,
+          "contradiction -> neutral": 9
+        }
+      },
+      "en": {
+        "correct": 221,
+        "total": 300,
+        "confusion": {
+          "neutral -> contradiction": 65,
+          "entailment -> contradiction": 2,
+          "contradiction -> neutral": 4,
+          "entailment -> neutral": 2,
+          "contradiction -> entailment": 2,
+          "neutral -> entailment": 4
+        }
+      },
+      "hi": {
+        "correct": 207,
+        "total": 300,
+        "confusion": {
+          "entailment -> neutral": 4,
+          "neutral -> entailment": 55,
+          "contradiction -> entailment": 7,
+          "neutral -> contradiction": 22,
+          "contradiction -> neutral": 5
+        }
+      },
+      "entailment": {
+        "correct": 192,
+        "total": 200,
+        "confusion": {
+          "entailment -> contradiction": 2,
+          "entailment -> neutral": 6
+        }
+      },
+      "neutral": {
+        "correct": 54,
+        "total": 200,
+        "confusion": {
+          "neutral -> contradiction": 87,
+          "neutral -> entailment": 59
+        }
+      },
+      "contradiction": {
+        "correct": 182,
+        "total": 200,
+        "confusion": {
+          "contradiction -> entailment": 9,
+          "contradiction -> neutral": 9
+        }
+      }
+    },
+    "calibrated": {
+      "all": {
+        "correct": 549,
+        "total": 600,
+        "confusion": {
+          "entailment -> neutral": 15,
+          "contradiction -> neutral": 14,
+          "entailment -> contradiction": 2,
+          "neutral -> entailment": 6,
+          "neutral -> contradiction": 12,
+          "contradiction -> entailment": 2
+        }
+      },
+      "en": {
+        "correct": 277,
+        "total": 300,
+        "confusion": {
+          "entailment -> neutral": 3,
+          "contradiction -> neutral": 6,
+          "entailment -> contradiction": 2,
+          "neutral -> entailment": 1,
+          "neutral -> contradiction": 10,
+          "contradiction -> entailment": 1
+        }
+      },
+      "hi": {
+        "correct": 272,
+        "total": 300,
+        "confusion": {
+          "entailment -> neutral": 12,
+          "neutral -> entailment": 5,
+          "contradiction -> neutral": 8,
+          "neutral -> contradiction": 2,
+          "contradiction -> entailment": 1
+        }
+      },
+      "entailment": {
+        "correct": 183,
+        "total": 200,
+        "confusion": {
+          "entailment -> neutral": 15,
+          "entailment -> contradiction": 2
+        }
+      },
+      "neutral": {
+        "correct": 182,
+        "total": 200,
+        "confusion": {
+          "neutral -> entailment": 6,
+          "neutral -> contradiction": 12
+        }
+      },
+      "contradiction": {
+        "correct": 184,
+        "total": 200,
+        "confusion": {
+          "contradiction -> neutral": 14,
+          "contradiction -> entailment": 2
+        }
+      }
+    }
+  },
+  "app_pipeline_replay": {
+    "examples": 12,
+    "method": "Run claim extraction and evidence verification with supplied passages.",
+    "before": {
+      "correct": 7,
+      "missing_claims": 4
+    },
+    "after": {
+      "correct": 10,
+      "missing_claims": 0
+    },
+    "after_by_language": {
+      "en": {
+        "correct": 6,
+        "total": 6
+      },
+      "hi": {
+        "correct": 4,
+        "total": 6
+      }
+    },
+    "remaining_errors": [
+      {
+        "group": "train-fact-geometry-hexagon",
+        "language": "hi",
+        "question": "Ek shatbhuj ki kitni bhujaen hoti hain?",
+        "answer": "Ek shatbhuj ki aath bhujaen hoti hain.",
+        "evidence": "A hexagon is a six-sided polygon.",
+        "label": "contradiction",
+        "topic": "geometry",
+        "origin": "authored factual",
+        "app_verifier": "neutral",
+        "claims": [
+          "Ek shatbhuj ki aath bhujaen hoti hain."
+        ],
+        "evidence_quote": ""
+      },
+      {
+        "group": "train-hi-forecast-019",
+        "language": "hi",
+        "question": "Harbor Point mausam kendra par shukravaar dopahar ka temperature kitna tha?",
+        "answer": "Harbor Point mausam kendra par shukravaar dopahar 12 baje 42 degree Celsius tha.",
+        "evidence": "On Friday at noon, the thermometer at the Harbor Point observatory read 42 degrees Celsius.",
+        "label": "entailment",
+        "topic": "weather",
+        "origin": "fictional record",
+        "app_verifier": "neutral",
+        "claims": [
+          "Harbor Point mausam kendra par shukravaar dopahar 12 baje 42 degree Celsius tha."
+        ],
+        "evidence_quote": ""
+      }
+    ]
+  },
+  "automated_regression_tests": {
+    "passed": 110
+  }
+}
