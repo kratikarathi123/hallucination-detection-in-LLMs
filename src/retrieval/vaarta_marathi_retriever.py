@@ -8,12 +8,13 @@ from rank_bm25 import BM25Okapi
 from src.retrieval.reranker import EvidenceReranker
 
 
-WIKIPEDIA_CORPUS = Path(
-    "data/processed/marathi_wikipedia_corpus.json"
-)
-SANGRAHA_CORPUS = Path(
-    "data/processed/sangraha_verified_corpus.json"
-)
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+WIKIPEDIA_CORPUS = _REPO_ROOT / "data/processed/marathi_wikipedia_corpus.json"
+SANGRAHA_CORPUS = _REPO_ROOT / "data/processed/sangraha_verified_corpus.json"
+
+
+class MarathiCorpusSetupError(FileNotFoundError):
+    """One or more required Marathi corpus files are missing."""
 
 
 def tokenize(text):
@@ -31,13 +32,26 @@ class VaartaMarathiRetriever:
     ):
         self.candidate_top_k = candidate_top_k
         self.final_top_k = final_top_k
-        self.reranker = reranker or EvidenceReranker()
 
         corpus_paths = (
             [Path(corpus_path)]
             if corpus_path is not None
             else [WIKIPEDIA_CORPUS, SANGRAHA_CORPUS]
         )
+        missing = [path for path in corpus_paths if not path.is_file()]
+        if missing:
+            message = "Missing Marathi corpus file(s): " + ", ".join(map(str, missing))
+            if corpus_path is None:
+                commands = []
+                if WIKIPEDIA_CORPUS in missing:
+                    commands.append("python -m experiments.prepare_marathi_wikipedia")
+                if SANGRAHA_CORPUS in missing:
+                    commands.append("python -m experiments.prepare_sangraha_verified")
+                message += (
+                    f". From {_REPO_ROOT}, run " + " and ".join(commands)
+                    + ", then restart the app or retry the evidence pipeline."
+                )
+            raise MarathiCorpusSetupError(message)
 
         self.documents = []
         self.indexes = []
@@ -78,6 +92,7 @@ class VaartaMarathiRetriever:
 
             print(f"BM25 index ready: {path}")
 
+        self.reranker = reranker or EvidenceReranker()
         print(
             f"Marathi retrieval ready with "
             f"{len(self.indexes)} corpus index(es)."

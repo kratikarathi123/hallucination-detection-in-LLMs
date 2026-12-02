@@ -19,6 +19,7 @@ import os
 from collections.abc import Callable
 from itertools import zip_longest
 from pathlib import Path
+from threading import Lock
 
 import regex
 import requests
@@ -42,6 +43,7 @@ load_dotenv(Path(__file__).resolve().parents[2] / ".env", override=False)
 
 # Cached singleton retriever and reranker instances
 _LOCAL_RETRIEVERS: dict = {}
+_MARATHI_RETRIEVER_LOCK = Lock()
 _RERANKER_INSTANCE = None
 _PASSAGES_PER_SOURCE = 5
 _DEVANAGARI = regex.compile(r"[\p{Devanagari}&&\p{L}]", flags=regex.V1)
@@ -159,9 +161,27 @@ def get_local_retriever(language: str):
       - 'en': MIRACLEnglishShardRetriever
       - 'hi': MIRACLShardRetriever(language='hi')
       - 'bn': MIRACLBengaliShardRetriever
-      - 'mr': VaartaMarathiRetriever (if corpus files exist)
+      - 'mr': VaartaMarathiRetriever (if corpus files exist); setup errors are
+        cached until the process restarts
     """
     language = (language or "en").lower().strip()
+    if language == "mr":
+        from src.retrieval.vaarta_marathi_retriever import (
+            MarathiCorpusSetupError,
+            VaartaMarathiRetriever,
+        )
+
+        with _MARATHI_RETRIEVER_LOCK:
+            if language not in _LOCAL_RETRIEVERS:
+                print("[orchestrator] Initializing local Vaarta Marathi retriever...")
+                try:
+                    _LOCAL_RETRIEVERS[language] = VaartaMarathiRetriever()
+                except MarathiCorpusSetupError as exc:
+                    # Retain the setup instructions for later claim warnings.
+                    _LOCAL_RETRIEVERS[language] = str(exc)
+            cached = _LOCAL_RETRIEVERS[language]
+        return None if isinstance(cached, str) else cached
+
     if language in _LOCAL_RETRIEVERS:
         return _LOCAL_RETRIEVERS[language]
 
@@ -178,10 +198,6 @@ def get_local_retriever(language: str):
         from src.retrieval.miracl_bengali_shard_retriever import MIRACLBengaliShardRetriever
         print("[orchestrator] Initializing local MIRACL Bengali retriever...")
         retriever = MIRACLBengaliShardRetriever()
-    elif language == "mr":
-        from src.retrieval.vaarta_marathi_retriever import VaartaMarathiRetriever
-        print("[orchestrator] Initializing local Vaarta Marathi retriever...")
-        retriever = VaartaMarathiRetriever()
     else:
         print(f"[orchestrator] No local corpus retriever configured for language '{language}'.")
 
@@ -285,6 +301,10 @@ def retrieve_evidence_for_claim(
             for passage in local_passages:
                 if not passage.get("source"):
                     passage["source"] = "vaarta" if corpus_language == "mr" else "miracl"
+        elif corpus_language == "mr":
+            setup_error = _LOCAL_RETRIEVERS.get("mr")
+            if isinstance(setup_error, str):
+                on_warning(f"Local MR retrieval failed: {setup_error}")
     except Exception as exc:
         on_warning(f"Local {corpus_language.upper()} retrieval failed: {exc}")
 

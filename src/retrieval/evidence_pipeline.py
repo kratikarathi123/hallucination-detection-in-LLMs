@@ -12,6 +12,7 @@ from src.retrieval.miracl_bengali_shard_retriever import (
     MIRACLBengaliShardRetriever,
 )
 from src.retrieval.vaarta_marathi_retriever import (
+    MarathiCorpusSetupError,
     VaartaMarathiRetriever,
 )
 from src.retrieval.reranker import EvidenceReranker
@@ -284,7 +285,9 @@ def merge_web_evidence(final_evidence, claims):
         record["evidence"] = local_passages + web_passages
         if record["evidence"]:
             record["retrieval_status"] = "success"
-        elif record.get("retrieval_status") not in {"language_not_supported"}:
+        elif record.get("retrieval_status") not in {
+            "language_not_supported", "local_corpus_unavailable",
+        }:
             record["retrieval_status"] = "no_evidence_found"
         add_evidence_summary(record)
         if web_passages:
@@ -373,7 +376,14 @@ def main(output_file=EVIDENCE_FILE, sample_id=None):
                     == item["claim"]
                 )
                 same_language = existing.get("language") == language
-                has_evidence = bool(existing.get("evidence"))
+                passages = existing.get("evidence") or []
+                has_evidence = bool(passages)
+                if language == "mr":
+                    # Cached web evidence can predate the local corpus setup.
+                    has_evidence = any(
+                        isinstance(passage, dict) and source_family(passage) != "web_search"
+                        for passage in passages
+                    )
 
                 if same_claim and same_language and has_evidence:
                     print(
@@ -436,10 +446,13 @@ def main(output_file=EVIDENCE_FILE, sample_id=None):
 
     if pending_by_language["mr"]:
         print("\nLoading Marathi retriever...")
-        retrievers["mr"] = VaartaMarathiRetriever(
-            candidate_top_k=CANDIDATE_TOP_K,
-            final_top_k=FINAL_TOP_K,
-        )
+        try:
+            retrievers["mr"] = VaartaMarathiRetriever(
+                candidate_top_k=CANDIDATE_TOP_K,
+                final_top_k=FINAL_TOP_K,
+            )
+        except MarathiCorpusSetupError as exc:
+            print(f"Skipping Marathi local retrieval: {exc}")
 
     for language in ("en", "hi", "bn", "mr"):
         items = pending_by_language[language]
@@ -448,13 +461,16 @@ def main(output_file=EVIDENCE_FILE, sample_id=None):
             print(f"\n{language.upper()}: no new retrieval needed.")
             continue
 
-        retriever = retrievers[language]
+        retriever = retrievers.get(language)
 
         print(f"\n{'=' * 70}")
         print(f"{language.upper()} RETRIEVAL")
         print(f"{'=' * 70}")
 
-        if language == "en":
+        if retriever is None:
+            candidate_batches = [[] for _ in items]
+
+        elif language == "en":
             candidate_batches = retriever.retrieve_many(
                 [item["claim"] for item in items],
                 top_k=CANDIDATE_TOP_K,
@@ -518,15 +534,16 @@ def main(output_file=EVIDENCE_FILE, sample_id=None):
 
             # Replace stale claim text/evidence with this retrieval result.
             # Cached Web Search evidence is merged after retrieval below.
+            retrieval_status = "success" if results else "no_evidence_found"
+            if retriever is None:
+                retrieval_status = "local_corpus_unavailable"
             all_evidence[key] = {
                 "sample_id": item["sample_id"],
                 "claim_id": item["claim_id"],
                 "claim": item["claim"],
                 "language": language,
                 "evidence": results,
-                "retrieval_status": (
-                    "success" if results else "no_evidence_found"
-                ),
+                "retrieval_status": retrieval_status,
             }
 
     # Write current claims in their original order.
