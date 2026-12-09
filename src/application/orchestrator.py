@@ -33,7 +33,7 @@ from src.explanation.confidence import calculate_confidence, generate_explanatio
 from src.generation.llm import generate_answer, MODEL_NAME, LANGUAGE_NAMES
 from src.retrieval.tokenizer import tokenize
 from src.verification.officeholders import (
-    OfficeClaim, current_office_claim, expand_office_shorthand, office_source_priority,
+    OfficeClaim, current_office_claim, expand_office_shorthand, office_source_priority, official_search_domains,
 )
 from src.verification.verifier import verify_claim as _nli_verify_claim
 
@@ -124,7 +124,7 @@ def _alternate_query(claim: str, question: str, language: str, office: OfficeCla
     return ""
 
 
-def _merge_evidence(first: list[dict], second: list[dict]) -> list[dict]:
+def _merge_evidence(first: list[dict], second: list[dict], *, current_office=False) -> list[dict]:
     """Leave room for both searches within the existing per-source limit."""
     combined = []
     seen = set()
@@ -133,21 +133,20 @@ def _merge_evidence(first: list[dict], second: list[dict]) -> list[dict]:
             [p for p in results if (p.get("source") == "web") == (source == "web")]
             for results in (first, second)
         )
+        candidates = [(index, passage) for pair in zip_longest(first_group, second_group)
+                      for index, passage in enumerate(pair) if passage]
+        if current_office and source == "web":
+            candidates.sort(key=lambda item: office_source_priority(item[1]), reverse=True)
         group = []
-        for pair in zip_longest(first_group, second_group):
-            for index, p in enumerate(pair):
-                if not p:
-                    continue
-                url = (p.get("url") or "").split("#", 1)[0].rstrip("/")
-                key = url or (p.get("title"), p.get("text"))
-                if key in seen:
-                    continue
-                seen.add(key)
-                if index and source == "web" and p.get("docid"):
-                    p = {**p, "docid": f"alternate_{p['docid']}"}
-                group.append(p)
-                if len(group) == _PASSAGES_PER_SOURCE:
-                    break
+        for index, passage in candidates:
+            url = (passage.get("url") or "").split("#", 1)[0].rstrip("/")
+            key = url or (passage.get("title"), passage.get("text"))
+            if key in seen:
+                continue
+            seen.add(key)
+            if index and source == "web" and passage.get("docid"):
+                passage = {**passage, "docid": f"alternate_{passage['docid']}"}
+            group.append(passage)
             if len(group) == _PASSAGES_PER_SOURCE:
                 break
         combined.extend(group)
@@ -218,11 +217,15 @@ def _get_reranker():
     return _RERANKER_INSTANCE if _RERANKER_INSTANCE is not False else None
 
 
-def _retrieve_web_evidence(query: str, api_key: str, top_k: int, *, current_office=False) -> list[dict]:
+def _retrieve_web_evidence(query: str, api_key: str, top_k: int, *, current_office=False,
+                           include_domains=None) -> list[dict]:
     """Look up this claim with Tavily and keep the source links for verification."""
     payload = {"query": query, "search_depth": "basic", "max_results": min(top_k, 20)}
     if current_office:
         payload["include_published_date"] = True
+    if include_domains:
+        payload["include_domains"] = include_domains
+        payload["include_raw_content"] = "markdown"
     response = requests.post(
         "https://api.tavily.com/search",
         json=payload,
@@ -235,6 +238,10 @@ def _retrieve_web_evidence(query: str, api_key: str, top_k: int, *, current_offi
     passages = []
     for rank, r in enumerate(results, start=1):
         text = (r.get("content") or "").strip()
+        if include_domains and isinstance(r.get("raw_content"), str):
+            # The search excerpt may omit the heading that marks a profile
+            # as archived. Preserve the beginning of the retrieved page.
+            text = r["raw_content"][:4000].strip() or text
         url = r.get("url", "")
         title = r.get("title", "")
         if not text or not url:
@@ -276,6 +283,7 @@ def retrieve_evidence_for_claim(
     on_warning=print,
     office: OfficeClaim | None = None,
     search_query: str = "",
+    official_only: bool = False,
 ) -> list[dict]:
     """Return up to top_k local and top_k web passages."""
     if top_k <= 0:
@@ -289,7 +297,7 @@ def retrieve_evidence_for_claim(
     corpus_language = _text_language(query, language)
     local_passages = []
     try:
-        retriever = get_local_retriever(corpus_language)
+        retriever = None if official_only else get_local_retriever(corpus_language)
         if retriever is not None:
             if corpus_language == "mr":
                 # Vaarta already reranks its own candidates.
@@ -301,7 +309,7 @@ def retrieve_evidence_for_claim(
             for passage in local_passages:
                 if not passage.get("source"):
                     passage["source"] = "vaarta" if corpus_language == "mr" else "miracl"
-        elif corpus_language == "mr":
+        elif corpus_language == "mr" and not official_only:
             setup_error = _LOCAL_RETRIEVERS.get("mr")
             if isinstance(setup_error, str):
                 on_warning(f"Local MR retrieval failed: {setup_error}")
@@ -313,7 +321,10 @@ def retrieve_evidence_for_claim(
 
     try:
         candidate_count = min(top_k * 2, 20) if office else top_k
-        web_passages = _retrieve_web_evidence(query, tavily_api_key, candidate_count, current_office=office is not None)
+        web_passages = _retrieve_web_evidence(
+            query, tavily_api_key, candidate_count, current_office=office is not None,
+            include_domains=official_search_domains(office) if official_only and office else None,
+        )
     except requests.HTTPError as exc:
         status = exc.response.status_code
         message = {
@@ -469,6 +480,7 @@ def run_verification_pipeline(
     language = (result.get("language") or "en").lower().strip()
     question = result.get("question") or ""
     answer = " ".join((result.get("answer") or "").split())
+    web_key = tavily_api_key if tavily_api_key is not None else os.environ.get("TAVILY_API_KEY", "")
     verified = []
 
     for i, claim_item in enumerate(claims):
@@ -530,15 +542,26 @@ def run_verification_pipeline(
         if (verification["label"] == "unsupported" and verification.get("review_status") != "failed"
                 and verification.get("confidence_status") != "conflicting_scores"
                 and (not reference or subject)):
-            alternate = _alternate_query(verification_claim, "" if reference else question, language, office)
+            alternate = ""
+            if not office or web_key.strip():
+                alternate = _alternate_query(verification_claim, "" if reference else question, language, office)
+            if office and web_key.strip():
+                # Try a different search intent when a broad search only finds
+                # background articles. Keep the claimed name out of both queries.
+                query = alternate or office.query
+                official_terms = ("आधिकारिक सरकारी प्रोफ़ाइल" if _text_language(query, office.language) == "hi"
+                                  else "official government profile")
+                alternate = f"{query.rstrip('?')} {official_terms}"
             if alternate:
                 if stage_callback:
-                    stage_callback("Searching in the other language…")
+                    stage_callback(f"Searching government websites for {office.place}…" if office
+                                   else "Searching in the other language…")
                 additional = retrieve_evidence_for_claim(
                     verification_claim, language=language, tavily_api_key=tavily_api_key,
-                    on_warning=retrieval_warnings.append, search_query=alternate, **office_options,
+                    on_warning=retrieval_warnings.append, search_query=alternate,
+                    official_only=office is not None, **office_options,
                 )
-                merged = _merge_evidence(passages, additional)
+                merged = _merge_evidence(passages, additional, current_office=office is not None)
                 if additional and merged != passages:
                     passages = merged
                     if stage_callback:

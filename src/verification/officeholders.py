@@ -7,6 +7,8 @@ from difflib import SequenceMatcher
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
+from babel import Locale
+
 
 _ROLE_ALIASES = {
     alias.casefold(): (role, short_role)
@@ -47,14 +49,22 @@ _ARCHIVE = re.compile(
     r"\b(?:former|previous|past|history|historical|archive[ds]?|list of (?:all )?"
     r"(?:prime ministers|chief ministers|presidents|governors|mayors|chancellors))\b", re.I,
 )
-_PROFILE = re.compile(r"\b(?:profile|know (?:the|your))\b", re.I)
+_FORMER_OFFICE_HEADING = re.compile(
+    r"(?:\b|(?<=[a-z])(?=[A-Z]))"
+    r"(?i:(?:former|previous|past)\s+(?:prime minister|chief minister|president|governor|mayor|chancellor|head of state))\b",
+)
+_PROFILE = re.compile(r"\b(?:profile|biograph(?:y|ie)|about (?:the|our)|know (?:the|your))\b", re.I)
 _DIRECTORY = re.compile(
     r"\b(?:administration|who.?s who|directory|council of ministers|cabinet(?: ministers)?|"
     r"office of the|(?:president|minister|mayor|governor|chancellor)(?:'s)? office)\b", re.I,
 )
+_OFFICIAL_DOMAINS = (
+    "gov", "gov.*", "nic.in", "gob.*", "gc.ca", "canada.ca", "gouv.fr", "govt.nz",
+    "bund.de", "parliament.uk", "elysee.fr",
+)
 _GOV_HOST = re.compile(
-    r"(?:^|\.)(?:gov(?:\.[a-z]{2})?|(?:nic\.in|gob\.[a-z]{2}|gc\.ca|canada\.ca|"
-    r"gouv\.fr|govt\.nz|bund\.de|parliament\.uk|elysee\.fr))$", re.I,
+    r"(?:^|\.)(?:" + "|".join(re.escape(domain).replace(r"\*", "[a-z]{2}")
+                              for domain in _OFFICIAL_DOMAINS) + r")$", re.I,
 )
 _RECENT_DAYS = 30
 _PM_QUESTION = re.compile(
@@ -128,6 +138,21 @@ class OfficeClaim:
         return f"Who is the current {self.role} of {self.place}?"
 
 
+def official_search_domains(office):
+    """Prefer the named country's government namespace when it is known."""
+    for language in dict.fromkeys((office.language, "en")):
+        for code, name in Locale.parse(language).territories.items():
+            if len(code) == 2 and name.casefold() == office.place.casefold():
+                suffix = code.lower()
+                if suffix == "us":
+                    return ["*.gov"]
+                return [f"*.gov.{suffix}", f"*.gob.{suffix}", *(
+                    pattern for domain in _OFFICIAL_DOMAINS if domain.endswith(f".{suffix}")
+                    for pattern in (domain, f"*.{domain}")
+                )]
+    return [pattern for domain in _OFFICIAL_DOMAINS for pattern in (domain, f"*.{domain}")]
+
+
 def _hindi_office_claim(sentence, question, read):
     if _HINDI_NOT_CURRENT.search(sentence):
         return None
@@ -197,20 +222,27 @@ def expand_office_shorthand(claim: str, question: str) -> str:
     return expanded if current_office_claim(expanded) else claim
 
 
-def _profile_identity(office: OfficeClaim, paragraph: str) -> tuple[str, str]:
-    """Read the opening identity statement on a standing official profile."""
-    place = re.escape(office.place)
+def _profile_identity(office: OfficeClaim, ev: dict) -> tuple[str, str]:
+    """Read an identity statement on a standing official profile."""
+    place = _place_pattern(office)
     role = re.escape(office.role)
-    sentence = re.split(r"(?<!\bSmt\.)(?<!\bSh\.)(?<!\bMr\.)(?<!\bMs\.)(?<!\bDr\.)(?<=\.)\s+",
-                        paragraph, maxsplit=1, flags=re.I)[0]
-    intro = re.match(
-        rf"^(?:(?:Shri|Smt\.|Sh\.|Mr\.|Ms\.|Dr\.) )?(?P<holder>{_WORDS}?) "
+    honorific = r"(?:Shri|Smt\.|Sh\.|Mr\.|Ms\.|Dr\.) "
+    # A capitalized honorific can mark the start of a paragraph joined to
+    # an image caption without whitespace in the search excerpt.
+    caption_boundary = re.compile(rf"(?<=[a-z])(?={honorific})")
+    intro = re.compile(
+        rf"^(?:{honorific})?(?P<holder>{_WORDS}?) "
         rf"(?:was sworn[- ]in as|is) (?:the )?(?:\d+(?:st|nd|rd|th) )?(?:current )?"
-        rf"(?:{place}['’]s {role}|{role} of {place})\b",
-        sentence, re.I,
+        rf"(?:{place}['’]s {role}|{role} of {place})\b", re.I,
     )
-    if intro and not _NOT_A_NAME.search(intro["holder"]):
-        return intro["holder"], sentence
+    for text in (ev.get("text") or "").splitlines():
+        sentence = _source_sentences({"text": text})[0]
+        if _NON_CURRENT.search(sentence):
+            continue
+        candidate = caption_boundary.split(sentence)[-1]
+        match = intro.match(candidate)
+        if match and not _NOT_A_NAME.search(match["holder"]):
+            return match["holder"], candidate
     return "", ""
 
 
@@ -254,6 +286,13 @@ def office_source_priority(ev):
     if _ARCHIVE.search(page) or _HINDI_ARCHIVE.search(page):
         return 0
     government = bool(_GOV_HOST.search(host))
+    if government and (_PROFILE.search(page) or _HINDI_PROFILE.search(page)):
+        # Profile excerpts can flatten a name, office label and term of office
+        # into one heading. Check the header so historical oaths cannot vote.
+        for line in (ev.get("text") or "").splitlines():
+            heading = line.strip()
+            if heading.startswith("#") and _FORMER_OFFICE_HEADING.search(heading):
+                return 0
     if _recent_publication(ev):
         return 2 if government else 1
     if government and not re.search(r"(?<!\d)(?:19|20)\d{2,6}(?!\d)|\b(?:news|press|speeches)\b", page, re.I):
@@ -322,7 +361,7 @@ def _directory_entry(office, ev):
 
 def _source_sentences(ev):
     body = " ".join((ev.get("text") or "").split())
-    return re.split(r"(?<!\bSh\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<=[.!?।॥])\s+", body) + [
+    return re.split(r"(?<!\bSh\.)(?<!\bSmt\.)(?<!\bDr\.)(?<!\bMr\.)(?<!\bMs\.)(?<=[.!?।॥])\s+", body) + [
         ev.get("title") or "",
     ]
 
@@ -442,7 +481,7 @@ def _english_identity(office, ev, priority, read):
     if not quote and priority == 2 and _PROFILE.search(
         re.sub(r"[-_/]+", " ", title + " " + urlsplit(ev["url"]).path)
     ):
-        holder, quote = _profile_identity(office, body)
+        holder, quote = _profile_identity(office, ev)
     if quote:
         return holder, quote
     recent = _recent_publication(ev)
@@ -510,6 +549,11 @@ def verify_officeholder(office, evidence, read):
     label, best, quote = "unsupported", None, ""
     verified_subject = ""
     reason = "No current source directly identifies the holder of this office and jurisdiction."
+    if evidence and not eligible:
+        reason = (
+            "Sources were retrieved, but none qualified as recent coverage or an official "
+            "profile or directory for checking the current officeholder."
+        )
     primary = [match for match in matches if match[-1] == 2]
     matches = [
         (aliases.get(_name(holder), _name(holder)), holder, ev, quote)

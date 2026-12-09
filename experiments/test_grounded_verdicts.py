@@ -374,6 +374,48 @@ class GroundedVerdictTests(unittest.TestCase):
         self.assertEqual(result["label"], "contradicted")
         self.assertEqual(result["best_evidence"], pmo)
 
+        excerpt = {**pmo, "text": "## Office profile\nOfficial portraitShri Robin Rivera was sworn in as "
+                   "Exampleland’s Prime Minister for the third time in 2024."}
+        result, read = self.check_office("Robin Rivera is the prime minister of Exampleland.", [excerpt])
+        self.assertEqual(result["label"], "supported")
+        self.assertTrue(result["evidence_quote"].startswith("Shri Robin Rivera"))
+        read.assert_not_called()
+
+    def test_former_office_heading_excludes_archived_official_profile(self):
+        former = {
+            "title": "Alex Roy Profile | President of Exampleland",
+            "url": "https://example.gov/alex-roy-profile",
+            "text": "#### Alex RoyFORMER PRESIDENT OF EXAMPLELANDTerm of Office: 2010 – 2015\n"
+                    "Alex Roy was sworn in as the 14th President of Exampleland in 2010.",
+        }
+        current = {
+            "title": "Profile | President of Exampleland",
+            "url": "https://example.gov/profile",
+            "text": "#### Profile of the President\n"
+                    "Robin Rivera was sworn in as the 15th President of Exampleland in 2022.",
+        }
+        result, read = self.check_office("Alex Roy is President of Exampleland.", [former, current])
+        self.assertEqual(result["label"], "contradicted")
+        self.assertEqual(result["best_evidence"], current)
+        read.assert_not_called()
+
+    def test_official_web_search_preserves_the_archived_profile_heading(self):
+        result = {
+            "title": "Alex Roy Profile", "url": "https://example.gov/profile",
+            "content": "Alex Roy was sworn in as President of Exampleland in 2010.",
+            "raw_content": "### Former President of Exampleland\nAlex Roy was sworn in in 2010.",
+        }
+        with patch.object(orchestrator.requests, "post") as post:
+            post.return_value.json.return_value = {"results": [result]}
+            evidence = orchestrator._retrieve_web_evidence(
+                "current President of Exampleland", "test", 5,
+                current_office=True, include_domains=["*.gov"],
+            )
+        self.assertEqual(post.call_args.kwargs["json"]["include_raw_content"], "markdown")
+        verdict, read = self.check_office("Alex Roy is President of Exampleland.", evidence)
+        self.assertEqual(verdict["label"], "unsupported")
+        read.assert_not_called()
+
     def test_app_shows_deciding_quote_instead_of_raw_nli_support(self):
         app = AppTest.from_file("app.py").run()
         app.session_state["latest_result"] = {
@@ -399,6 +441,57 @@ class GroundedVerdictTests(unittest.TestCase):
         self.assertIn("Chief Minister of Haryana", query)
         self.assertNotIn("Sonali", query)
         self.assertEqual(local.return_value.retrieve.call_args.args[0], query)
+
+    def test_inconclusive_office_search_retries_for_official_sources(self):
+        cases = (
+            ("Alex Roy is the President of Exampleland.", "en", "", {
+                "title": "President's biography | Exampleland",
+                "url": "https://example.gov/biography",
+                "text": "Robin Rivera is the President of Exampleland.",
+            }),
+            ("उदयनगर के महापौर रवि राज हैं।", "hi", "", {
+                "title": "महापौर का प्रोफ़ाइल",
+                "url": "https://example.gov/hi/profile",
+                "text": "माया सिंह उदयनगर की वर्तमान महापौर हैं।",
+            }),
+            ("कनाडा के प्रधानमंत्री रवि राज हैं।", "hi", "Who is the current Prime Minister of Canada?", {
+                "title": "Prime Minister's profile",
+                "url": "https://example.gc.ca/profile",
+                "text": "Robin Rivera is the Prime Minister of Canada.",
+            }),
+        )
+        for claim, language, translation, official in cases:
+            with self.subTest(claim=claim):
+                prepared = {"language": language, "claims": [{"claim_id": 1, "claim": claim}]}
+                background = {**official, "url": "https://example.org/background", "source": "web"}
+                official = {**official, "source": "web"}
+                with (patch.object(orchestrator, "get_local_retriever", return_value=None),
+                      patch.object(orchestrator, "_rerank_evidence", side_effect=lambda _, rows, **kw: rows),
+                      patch.object(orchestrator, "_retrieve_web_evidence", side_effect=[[background], [official]]) as web,
+                      patch.object(orchestrator, "_read_model_json", return_value={"query": translation}),
+                      patch.object(verifier, "_compare_evidence", return_value={
+                          "jurisdiction": "Canada", "names": ["Ravi Raj"],
+                      })):
+                    verified, = orchestrator.run_verification_pipeline(
+                        prepared, tavily_api_key="test",
+                    )["verified_claims"]
+                first, second = (call.args[0] for call in web.call_args_list)
+                self.assertIsNone(web.call_args_list[0].kwargs["include_domains"])
+                domains = web.call_args_list[1].kwargs["include_domains"]
+                self.assertIn("*.gov.ca" if translation else "*.gov", domains)
+                self.assertNotEqual(first, second)
+                self.assertNotIn("Alex Roy" if language == "en" else "रवि राज", second)
+                self.assertIn("official government profile" if language == "en" or translation
+                              else "आधिकारिक सरकारी प्रोफ़ाइल", second)
+                self.assertEqual(verified["label"], "contradicted")
+                self.assertEqual(verified["best_evidence"]["url"], official["url"])
+                self.assertIn(verified["evidence_quote"], official["text"])
+
+    def test_filtered_sources_are_explained(self):
+        result, read = self.check_office(PM, [DUTIES])
+        self.assertIn("Sources were retrieved", result["summary"])
+        self.assertIn("none qualified", result["summary"])
+        read.assert_not_called()
 
     def test_batch_verifier_uses_same_office_check(self):
         result = pipeline.verify_item({"claim": PM, "evidence": [DUTIES]}, scorer=lambda *_: SUP)

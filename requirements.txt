@@ -23,6 +23,7 @@ sentencepiece       # multilingual tokenizers
 # Web evidence (optional — requires a Tavily API key)
 requests            # web_search_retriever.py and runtime web calls
 python-dotenv       # load .env for TAVILY_API_KEY
+Babel               # country names and territory codes for official searches
 
 # UI
 streamlit
